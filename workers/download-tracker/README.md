@@ -10,7 +10,7 @@ Expected route after that deploy: `https://memory-download-tracker.vibelock.work
 
 ## Count
 
-KV binding `DOWNLOADS`. Create a new namespace titled `MEMORY_DOWNLOADS` and replace the placeholder id in `wrangler.toml` before deploy. Do not reuse another product's namespace.
+KV binding `DOWNLOADS`. The checked-in id in `wrangler.toml` (`fe0e052b40b94833a4c00381af43ef2c`) is the live `MEMORY_DOWNLOADS` namespace. Forks that self-host should create their own KV namespace.
 
 Key layout: `memory|owner|repo|branch|fork`.
 

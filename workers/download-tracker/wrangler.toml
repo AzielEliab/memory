@@ -4,8 +4,8 @@ compatibility_date = "2026-11-20"
 workers_dev = true
 account_id = "ac575a9b822bea2bed97d0ab73aed238"
 
-# Placeholder id. Before deploy, create a NEW KV namespace titled MEMORY_DOWNLOADS
-# and replace this id. Do not reuse another product's namespace id.
+# Checked-in id fe0e052b40b94833a4c00381af43ef2c is the live MEMORY_DOWNLOADS namespace.
+# Forks that self-host should create their own KV namespace.
 # Local `wrangler dev` simulates DOWNLOADS and does not need the live id.
 [[kv_namespaces]]
 binding = "DOWNLOADS"

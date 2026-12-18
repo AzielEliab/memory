@@ -15,6 +15,7 @@ import { mkdir, readFile, appendFile } from "node:fs/promises";
 import path from "node:path";
 import { canonicalize, sha256Hex } from "./canon.js";
 import { boundMemoryMeta } from "./meta.js";
+import { withFileLock } from "./filelock.js";
 
 export const CL_VERSION = "CL-0.4";
 export const CL_SPEC = "CL-WP-0.4";
@@ -122,7 +123,10 @@ export class Vault {
    * current tips. There is no method that rewrites or deletes a line.
    */
   async commitLearnAndRose(build) {
-    return withLock(this.locks, "learn+rose", async () => {
+    return withLock(this.locks, "learn+rose", () =>
+      // AUD-120: cross-process exclusive lock, held across the tip read and
+      // both appends so concurrent OS processes cannot fork prev hashes.
+      withFileLock(this.dir, async () => {
       const learnRows = await this.load(LEARN_CHAIN);
       const roseRows = await this.load(ROSE_CHAIN);
       const built = await build({ learnRows, roseRows });
@@ -130,7 +134,8 @@ export class Vault {
       await this._appendUnlocked(ROSE_CHAIN, built.rose);
       await this._appendUnlocked(LEARN_CHAIN, built.stamp);
       return { ok: true, rose: built.rose, stamp: built.stamp, seq: learnRows.length + 1 };
-    });
+      }),
+    );
   }
 }
 

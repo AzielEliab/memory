@@ -1,25 +1,47 @@
 /**
  * AUD-120: cross-process exclusive lock for the append-only learn/rose ledger.
  *
- * Uses an atomic lock directory (mkdir is atomic on local filesystems and works
- * the same on Linux, macOS and Windows; Node has no built-in flock). Zero
- * external dependencies. The lock lives beside the chains directory and is
- * never part of the ledger: chains/*.jsonl are only ever appended.
+ * Lock file: <vault>/.learn-rose.lock (a regular file holding JSON owner
+ * metadata). Zero external dependencies; Node has no built-in flock.
  *
- * Stale locks (owner process gone, or owner file missing/unreadable for longer
- * than the grace period) are broken by an atomic rename, so only one waiter can
- * take a given stale lock. Release only removes the lock if this holder still
- * owns it (token match).
+ * Acquisition is a single atomic step: the complete owner payload
+ * ({ pid, token, createdAt }) is written to a process-unique temp file first,
+ * then published at the lock path with link(2). link() fails with EEXIST if the
+ * lock exists, and the published file is already complete, so there is no
+ * window where the lock exists without valid owner metadata. If the filesystem
+ * does not support hard links (EPERM/ENOTSUP/EOPNOTSUPP/EXDEV), fall back to
+ * open(lockPath, "wx").
+ *
+ * Stale-lock recovery never renames or moves a lock. It runs only while the
+ * caller holds the recovery lock (<vault>/.learn-rose.recover.lock, acquired
+ * the same atomic way, released in finally). While holding it, recovery
+ * re-stats and re-reads the lock, confirms the owner pid is dead (or the
+ * content is unreadable past the grace period) AND that (dev, ino) and token
+ * still match the earlier observation, and only then unlinks it. Release also
+ * unlinks only if (dev, ino) and token still identify this holder's lock.
+ *
+ * Residual, documented: POSIX unlink() removes whatever is at a path, it cannot
+ * target a specific inode. A recovery-lock holder that is paused (e.g.
+ * SIGSTOP) past RECOVER_TTL_MS could therefore have its recovery lock judged
+ * stale; the re-checks narrow but cannot close that window portably.
+ *
+ * The lock lives beside the chains directory and is never part of the ledger:
+ * chains/*.jsonl are only ever appended.
  *
  * Author: Aziel Eliab. SPDX-License-Identifier: Apache-2.0
  */
 
-import { mkdir, readFile, writeFile, rename, rm, stat, rmdir, unlink } from "node:fs/promises";
+import { mkdir, readFile, writeFile, link, open, stat, unlink, rmdir, readdir } from "node:fs/promises";
 import path from "node:path";
 
-export const LOCK_DIR_NAME = ".learn-rose.lock";
+export const LOCK_DIR_NAME = ".learn-rose.lock"; // kept for API compatibility; the lock is now a file
+export const LOCK_FILE_NAME = ".learn-rose.lock";
+export const RECOVER_LOCK_FILE_NAME = ".learn-rose.recover.lock";
 export const DEFAULT_LOCK_TIMEOUT_MS = 30_000;
 export const DEFAULT_STALE_GRACE_MS = 5_000;
+export const RECOVER_TTL_MS = 10_000;
+
+const NO_HARDLINK = new Set(["EPERM", "ENOTSUP", "EOPNOTSUPP", "EXDEV", "EMLINK"]);
 
 function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
@@ -41,66 +63,169 @@ function newToken() {
   return [...bytes].map((b) => b.toString(16).padStart(2, "0")).join("");
 }
 
-async function readOwner(lockDir) {
-  try {
-    const raw = await readFile(path.join(lockDir, "owner.json"), "utf8");
-    const owner = JSON.parse(raw);
-    return owner && typeof owner === "object" ? owner : null;
-  } catch {
-    return null;
-  }
+function ownerPid(owner) {
+  if (!owner || typeof owner !== "object") return null;
+  return Number.isInteger(owner.pid) ? owner.pid : null;
 }
 
-async function isStale(lockDir, graceMs) {
+function ownerCreated(owner) {
+  if (!owner || typeof owner !== "object") return null;
+  const v = Number.isFinite(owner.createdAt) ? owner.createdAt : owner.created_ms;
+  return Number.isFinite(v) ? v : null;
+}
+
+/**
+ * Snapshot the lock at p: stat + parsed owner. Returns null if absent.
+ * Supports the legacy directory lock (.learn-rose.lock/owner.json) from the
+ * previous implementation so an upgrade can still recover it.
+ */
+async function snapshot(p) {
   let st;
   try {
-    st = await stat(lockDir);
-  } catch {
-    return false; // vanished; caller retries mkdir
+    st = await stat(p);
+  } catch (err) {
+    if (err && err.code === "ENOENT") return null;
+    throw err;
   }
-  const owner = await readOwner(lockDir);
-  if (owner && Number.isInteger(owner.pid)) {
-    if (pidAlive(owner.pid)) return false;
-    // Owner is gone.
+  let owner = null;
+  try {
+    const raw = await readFile(st.isDirectory() ? path.join(p, "owner.json") : p, "utf8");
+    const parsed = JSON.parse(raw);
+    owner = parsed && typeof parsed === "object" ? parsed : null;
+  } catch {
+    owner = null;
+  }
+  return { dev: st.dev, ino: st.ino, mtimeMs: st.mtimeMs, isDirectory: st.isDirectory(), owner };
+}
+
+function sameLock(a, b) {
+  if (!a || !b) return false;
+  if (a.dev !== b.dev || a.ino !== b.ino) return false;
+  const ta = a.owner && typeof a.owner.token === "string" ? a.owner.token : null;
+  const tb = b.owner && typeof b.owner.token === "string" ? b.owner.token : null;
+  return ta === tb;
+}
+
+function isStaleSnapshot(s, graceMs, ttlMs) {
+  if (!s) return false;
+  const pid = ownerPid(s.owner);
+  if (pid !== null) {
+    if (pidAlive(pid)) return false;
+    if (ttlMs !== undefined) {
+      const created = ownerCreated(s.owner);
+      const since = created !== null ? created : s.mtimeMs;
+      if (Date.now() - since <= ttlMs) return false;
+    }
     return true;
   }
-  // No readable owner: the creator may still be writing owner.json.
-  return Date.now() - st.mtimeMs > graceMs;
+  // No readable owner pid. With link() publication this only happens for a
+  // corrupt lock or the open("wx") fallback mid-write: require the grace.
+  return Date.now() - s.mtimeMs > graceMs;
 }
 
-async function breakStale(lockDir, graceMs) {
-  const tomb = `${lockDir}.stale.${process.pid}.${newToken()}`;
+/** Atomically publish a complete lock file. Returns handle or null if contended. */
+async function publish(lockPath, token) {
+  const payload = JSON.stringify({ pid: process.pid, token, createdAt: Date.now() });
+  const tmp = `${lockPath}.${process.pid}.${token}.tmp`;
   try {
-    await rename(lockDir, tomb);
-  } catch {
-    return false; // someone else broke or released it first
-  }
-  // Re-check what was actually moved: if a live holder acquired the lock
-  // between our staleness check and the rename, put it back untouched.
-  if (!(await isStale(tomb, graceMs))) {
+    await writeFile(tmp, payload, { encoding: "utf8", flag: "wx", mode: 0o600 });
     try {
-      await rename(tomb, lockDir);
-    } catch {
-      // lockDir exists again; handled by the re-check below
+      await link(tmp, lockPath);
+    } catch (err) {
+      if (err && err.code === "EEXIST") return null;
+      if (!err || !NO_HARDLINK.has(err.code)) throw err;
+      // Fallback for filesystems without hard links.
+      let fh;
+      try {
+        fh = await open(lockPath, "wx", 0o600);
+      } catch (err2) {
+        if (err2 && err2.code === "EEXIST") return null;
+        throw err2;
+      }
+      try {
+        await fh.writeFile(payload, "utf8");
+        await fh.sync();
+      } catch (err3) {
+        // Remove only the incomplete file this call created.
+        await fh.close().catch(() => {});
+        fh = null;
+        await unlink(lockPath).catch(() => {});
+        throw err3;
+      } finally {
+        if (fh) await fh.close();
+      }
     }
-    if (!(await isStale(tomb, graceMs))) return false;
+  } finally {
+    await unlink(tmp).catch(() => {});
   }
-  await rm(tomb, { recursive: true, force: true });
-  return true;
+  // link()/open("wx") succeeded, so this process owns the lock even if the
+  // follow-up stat fails; record identity when available.
+  const mine = await snapshot(lockPath).catch(() => null);
+  return mine && mine.owner && mine.owner.token === token ? mine : { token, unknownIdentity: true };
 }
 
-async function release(lockDir, token) {
-  const owner = await readOwner(lockDir);
-  if (!owner || owner.token !== token) return; // not ours (was broken as stale)
+async function removeIfSame(lockPath, expected) {
+  const now = await snapshot(lockPath);
+  if (!sameLock(now, expected)) return false;
   try {
-    await unlink(path.join(lockDir, "owner.json"));
-  } catch {
-    // already gone
+    if (now.isDirectory) {
+      await unlink(path.join(lockPath, "owner.json")).catch(() => {});
+      await rmdir(lockPath);
+    } else {
+      await unlink(lockPath);
+    }
+    return true;
+  } catch (err) {
+    if (err && err.code === "ENOENT") return false;
+    throw err;
   }
+}
+
+async function releaseOwned(lockPath, token, mine) {
+  const now = await snapshot(lockPath);
+  if (!now || !now.owner || now.owner.token !== token) return; // not ours: never remove it
+  if (mine && !mine.unknownIdentity && (now.dev !== mine.dev || now.ino !== mine.ino)) return;
+  await unlink(lockPath).catch(() => {});
+}
+
+async function acquireRecovery(recoverPath, deadline, graceMs) {
+  const token = newToken();
+  let delay = 3;
+  for (;;) {
+    const mine = await publish(recoverPath, token);
+    if (mine) return { token, mine };
+    const seen = await snapshot(recoverPath);
+    if (seen && isStaleSnapshot(seen, graceMs, RECOVER_TTL_MS)) {
+      // Recovery-lock holder is dead (or unreadable past grace) and past TTL.
+      // Re-check identity right before unlinking; never touch a live holder.
+      const again = await snapshot(recoverPath);
+      if (sameLock(seen, again) && isStaleSnapshot(again, graceMs, RECOVER_TTL_MS)) {
+        await removeIfSame(recoverPath, again);
+      }
+      continue;
+    }
+    if (Date.now() >= deadline) return null;
+    await sleep(delay + Math.floor(Math.random() * delay));
+    delay = Math.min(delay * 2, 50);
+  }
+}
+
+/** Returns true if a stale lock was removed (or vanished), false otherwise. */
+async function recoverStale(lockPath, recoverPath, graceMs, deadline) {
+  const observed = await snapshot(lockPath);
+  if (!observed) return true;
+  if (!isStaleSnapshot(observed, graceMs)) return false;
+  const rec = await acquireRecovery(recoverPath, deadline, graceMs);
+  if (!rec) return false;
   try {
-    await rmdir(lockDir);
-  } catch {
-    // already gone or replaced
+    // Re-stat and re-read while holding the recovery lock.
+    const now = await snapshot(lockPath);
+    if (!now) return true;
+    if (!sameLock(observed, now)) return false;
+    if (!isStaleSnapshot(now, graceMs)) return false;
+    return await removeIfSame(lockPath, now);
+  } finally {
+    await releaseOwned(recoverPath, rec.token, rec.mine);
   }
 }
 
@@ -112,42 +237,47 @@ export async function withFileLock(vaultDir, fn, options = {}) {
   const timeoutMs = Number.isFinite(options.timeoutMs) ? options.timeoutMs : DEFAULT_LOCK_TIMEOUT_MS;
   const graceMs = Number.isFinite(options.staleGraceMs) ? options.staleGraceMs : DEFAULT_STALE_GRACE_MS;
   await mkdir(vaultDir, { recursive: true });
-  const lockDir = path.join(vaultDir, LOCK_DIR_NAME);
+  const lockPath = path.join(vaultDir, LOCK_FILE_NAME);
+  const recoverPath = path.join(vaultDir, RECOVER_LOCK_FILE_NAME);
   const token = newToken();
   const deadline = Date.now() + timeoutMs;
   let delay = 5;
+  let mine = null;
   for (;;) {
-    try {
-      await mkdir(lockDir);
-      try {
-        await writeFile(
-          path.join(lockDir, "owner.json"),
-          JSON.stringify({ pid: process.pid, token, created_ms: Date.now() }),
-          { encoding: "utf8", flag: "wx" },
-        );
-      } catch (err) {
-        await rm(lockDir, { recursive: true, force: true });
-        throw err;
-      }
-      break;
-    } catch (err) {
-      if (!err || err.code !== "EEXIST") throw err;
-      if (await isStale(lockDir, graceMs)) {
-        await breakStale(lockDir, graceMs);
-        continue;
-      }
-      if (Date.now() >= deadline) {
-        const e = new Error(`MEMORY-LOCK-TIMEOUT: could not acquire ${LOCK_DIR_NAME} within ${timeoutMs} ms`);
-        e.code = "MEMORY-LOCK-TIMEOUT";
-        throw e;
-      }
-      await sleep(delay + Math.floor(Math.random() * delay));
-      delay = Math.min(delay * 2, 100);
+    mine = await publish(lockPath, token);
+    if (mine) break;
+    if (await recoverStale(lockPath, recoverPath, graceMs, deadline)) {
+      continue;
     }
+    if (Date.now() >= deadline) {
+      const e = new Error(`MEMORY-LOCK-TIMEOUT: could not acquire ${LOCK_FILE_NAME} within ${timeoutMs} ms`);
+      e.code = "MEMORY-LOCK-TIMEOUT";
+      throw e;
+    }
+    await sleep(delay + Math.floor(Math.random() * delay));
+    delay = Math.min(delay * 2, 100);
   }
   try {
     return await fn();
   } finally {
-    await release(lockDir, token);
+    await releaseOwned(lockPath, token, mine);
   }
 }
+
+/** Test helper: list leftover lock/temp artifacts in a vault dir. */
+export async function listLockArtifacts(vaultDir) {
+  let names = [];
+  try {
+    names = await readdir(vaultDir);
+  } catch {
+    return [];
+  }
+  return names.filter(
+    (n) =>
+      n === LOCK_FILE_NAME ||
+      n === RECOVER_LOCK_FILE_NAME ||
+      n.includes(".stale.") ||
+      (n.startsWith(".learn-rose.") && n.endsWith(".tmp")),
+  );
+}
+

@@ -31,7 +31,7 @@
  * Author: Aziel Eliab. SPDX-License-Identifier: Apache-2.0
  */
 
-import { mkdir, readFile, writeFile, link, open, stat, unlink, rmdir, readdir } from "node:fs/promises";
+import { mkdir, readFile, writeFile, link, open, stat, lstat, unlink, rmdir, readdir } from "node:fs/promises";
 import path from "node:path";
 
 export const LOCK_DIR_NAME = ".learn-rose.lock"; // kept for API compatibility; the lock is now a file
@@ -42,6 +42,32 @@ export const DEFAULT_STALE_GRACE_MS = 5_000;
 export const RECOVER_TTL_MS = 10_000;
 
 const NO_HARDLINK = new Set(["EPERM", "ENOTSUP", "EOPNOTSUPP", "EXDEV", "EMLINK"]);
+
+function lockError(code, message) {
+  const e = new Error(message);
+  e.code = code;
+  return e;
+}
+
+/**
+ * Wave 4A (AuditBot P3 on AUD-120): a symlink planted at a lock path is never
+ * followed and never removed. Fail closed with a labeled error instead.
+ */
+async function assertNotSymlink(p, name) {
+  let st;
+  try {
+    st = await lstat(p);
+  } catch (err) {
+    if (err && err.code === "ENOENT") return;
+    throw err;
+  }
+  if (st.isSymbolicLink()) {
+    throw lockError(
+      "MEMORY-LOCK-SYMLINK",
+      `MEMORY-LOCK-SYMLINK: ${name} is a symbolic link; refusing to follow or remove it. Inspect and remove it manually if it is unexpected.`,
+    );
+  }
+}
 
 function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
@@ -81,6 +107,19 @@ function ownerCreated(owner) {
  */
 async function snapshot(p) {
   let st;
+  try {
+    // lstat: never follow a symlink at the lock path.
+    st = await lstat(p);
+  } catch (err) {
+    if (err && err.code === "ENOENT") return null;
+    throw err;
+  }
+  if (st.isSymbolicLink()) {
+    throw lockError(
+      "MEMORY-LOCK-SYMLINK",
+      `MEMORY-LOCK-SYMLINK: ${path.basename(p)} is a symbolic link; refusing to follow or remove it. Inspect and remove it manually if it is unexpected.`,
+    );
+  }
   try {
     st = await stat(p);
   } catch (err) {
@@ -169,8 +208,31 @@ async function removeIfSame(lockPath, expected) {
   if (!sameLock(now, expected)) return false;
   try {
     if (now.isDirectory) {
+      // Wave 4A (AuditBot P3): a legacy directory lock holding anything besides
+      // owner.json is not ours to clean. Refuse before touching it.
+      const entries = await readdir(lockPath).catch((err) => {
+        if (err && err.code === "ENOENT") return [];
+        throw err;
+      });
+      const extra = entries.filter((n) => n !== "owner.json");
+      if (extra.length) {
+        throw lockError(
+          "MEMORY-LOCK-LEGACY-NOTEMPTY",
+          `MEMORY-LOCK-LEGACY-NOTEMPTY: legacy directory lock ${path.basename(lockPath)} contains unexpected entries (${extra.length}); refusing to remove unknown contents. Inspect it manually.`,
+        );
+      }
       await unlink(path.join(lockPath, "owner.json")).catch(() => {});
-      await rmdir(lockPath);
+      try {
+        await rmdir(lockPath);
+      } catch (err) {
+        if (err && err.code === "ENOTEMPTY") {
+          throw lockError(
+            "MEMORY-LOCK-LEGACY-NOTEMPTY",
+            `MEMORY-LOCK-LEGACY-NOTEMPTY: legacy directory lock ${path.basename(lockPath)} is not empty; refusing to remove unknown contents. Inspect it manually.`,
+          );
+        }
+        throw err;
+      }
     } else {
       await unlink(lockPath);
     }
@@ -244,6 +306,8 @@ export async function withFileLock(vaultDir, fn, options = {}) {
   let delay = 5;
   let mine = null;
   for (;;) {
+    await assertNotSymlink(lockPath, LOCK_FILE_NAME);
+    await assertNotSymlink(recoverPath, RECOVER_LOCK_FILE_NAME);
     mine = await publish(lockPath, token);
     if (mine) break;
     if (await recoverStale(lockPath, recoverPath, graceMs, deadline)) {
